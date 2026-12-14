@@ -21,8 +21,11 @@
 import QtQuick
 import QtQuick.Controls as QtControls
 import QtQuick.Layouts as QtLayouts
+import QtQuick.Dialogs as QtDialogs
 import org.kde.kirigami as Kirigami
 import org.kde.kcmutils as KCM
+import org.kde.plasma.plasmoid
+import org.kde.plasma.plasma5support as Plasma5Support
 
 KCM.SimpleKCM {
 	id: layoutGeneralRoot
@@ -39,6 +42,114 @@ KCM.SimpleKCM {
 	property alias cfg_showWindowIcons: showWindowIcons.checked
 	property alias cfg_showOnlyCurrentScreen: showOnlyCurrentScreen.checked
 	property alias cfg_hideDesktopsWithoutWindows: hideDesktopsWithoutWindows.checked
+
+	function shellQuote(str) {
+		return "'" + str.replace(/'/g, "'\\''") + "'"
+	}
+
+	function urlToPath(url) {
+		return decodeURIComponent(url.toString().replace(/^file:\/\//, ""))
+	}
+
+	function showMessage(type, text) {
+		transferMessage.type = type
+		transferMessage.text = text
+		transferMessage.visible = true
+	}
+
+	// the configuration also exposes read-only "<key>Default" entries, skip those
+	function settingKeys() {
+		const keys = Plasmoid.configuration.keys()
+		return keys.filter(key => !(key.endsWith("Default") && keys.includes(key.slice(0, -"Default".length))))
+	}
+
+	function exportConfig(path) {
+		const config = Plasmoid.configuration
+		const settings = {}
+		settingKeys().forEach(key => {
+			// prefer the values shown on this page so unapplied changes are exported too
+			const value = ("cfg_" + key) in layoutGeneralRoot ? layoutGeneralRoot["cfg_" + key] : config[key]
+			// colors are value types, store them as "#rrggbb" / "#aarrggbb" strings
+			settings[key] = typeof value === "object" ? value.toString() : value
+		})
+		const json = JSON.stringify({ plugin: Plasmoid.pluginName, config: settings }, null, "\t")
+		fileIO.run("printf '%s\\n' " + shellQuote(json) + " > " + shellQuote(path), i18n("Could not write %1", path), stdout => {
+			showMessage(Kirigami.MessageType.Positive, i18n("Configuration exported to %1", path))
+		})
+	}
+
+	function importConfig(path) {
+		fileIO.run("cat -- " + shellQuote(path), i18n("Could not read %1", path), stdout => {
+			let settings
+			try {
+				settings = JSON.parse(stdout).config
+			} catch (e) {}
+			if (!settings || typeof settings !== "object") {
+				showMessage(Kirigami.MessageType.Error, i18n("%1 is not a valid Compact Pager configuration file.", path))
+				return
+			}
+			const config = Plasmoid.configuration
+			settingKeys().forEach(key => {
+				if (!(key in settings)) {
+					return
+				}
+				config[key] = settings[key]
+				// keep this page in sync, otherwise applying it would revert the imported values
+				if (("cfg_" + key) in layoutGeneralRoot) {
+					layoutGeneralRoot["cfg_" + key] = settings[key]
+				}
+			})
+			config.writeConfig()
+			showMessage(Kirigami.MessageType.Positive, i18n("Configuration imported from %1", path))
+		})
+	}
+
+	Plasma5Support.DataSource {
+		id: fileIO
+		engine: "executable"
+		connectedSources: []
+
+		property var pending: ({})
+
+		function run(cmd, errorText, callback) {
+			pending[cmd] = { errorText, callback }
+			connectSource(cmd)
+		}
+
+		onNewData: (sourceName, data) => {
+			const job = pending[sourceName]
+			delete pending[sourceName]
+			disconnectSource(sourceName)
+			if (data["exit code"] !== 0) {
+				showMessage(Kirigami.MessageType.Error, job.errorText)
+			} else {
+				job.callback(data.stdout)
+			}
+		}
+	}
+
+	QtDialogs.FileDialog {
+		id: exportDialog
+		title: i18n("Export Configuration")
+		fileMode: QtDialogs.FileDialog.SaveFile
+		defaultSuffix: "json"
+		nameFilters: [i18n("JSON files (*.json)"), i18n("All files (*)")]
+		onAccepted: exportConfig(urlToPath(selectedFile))
+	}
+
+	QtDialogs.FileDialog {
+		id: importDialog
+		title: i18n("Import Configuration")
+		fileMode: QtDialogs.FileDialog.OpenFile
+		nameFilters: [i18n("JSON files (*.json)"), i18n("All files (*)")]
+		onAccepted: importConfig(urlToPath(selectedFile))
+	}
+
+	header: Kirigami.InlineMessage {
+		id: transferMessage
+		visible: false
+		showCloseButton: true
+	}
 
 	Kirigami.FormLayout {
 		id: layoutGeneral
@@ -144,6 +255,30 @@ KCM.SimpleKCM {
 		QtControls.CheckBox {
 			id: actionOnCompactLayout
 			text: i18n("Directly do selected action in compact layout\ninstead of expanding full layout")
+		}
+
+		Item {
+			Kirigami.FormData.isSection: true
+		}
+
+		QtLayouts.RowLayout {
+			Kirigami.FormData.label: i18n("Configuration:")
+
+			QtControls.Button {
+				icon.name: "document-export"
+				text: i18n("Export…")
+				onClicked: exportDialog.open()
+				QtControls.ToolTip.visible: hovered
+				QtControls.ToolTip.text: i18n("Save all settings of this pager to a file")
+			}
+
+			QtControls.Button {
+				icon.name: "document-import"
+				text: i18n("Import…")
+				onClicked: importDialog.open()
+				QtControls.ToolTip.visible: hovered
+				QtControls.ToolTip.text: i18n("Load settings from a file and apply them immediately")
+			}
 		}
 	}
 }
